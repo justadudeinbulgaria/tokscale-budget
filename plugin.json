@@ -1,0 +1,27 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "tokscale-budget",
+  "displayName": "Tokscale Budget",
+  "version": "1.0.0",
+  "description": "Policy-compliant tokscale session analytics, quota runout forecasting, and live budget tools for CLI workflows.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "justadudeinbulgaria",
+    "url": "https://github.com/justadudeinbulgaria"
+  },
+  "homepage": "https://github.com/justadudeinbulgaria/tokscale-budget",
+  "repository": "https://github.com/justadudeinbulgaria/tokscale-budget",
+  "license": "MIT",
+  "keywords": [
+    "tokscale",
+    "tokens",
+    "quota",
+    "budget",
+    "forecast"
+  ],
+  "suggestedPrompts": [
+    "/tokscale session",
+    "/tokscale forecast",
+    "/tokscale today"
+  ]
+}

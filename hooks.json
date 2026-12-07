@@ -1,0 +1,12 @@
+{
+  "tokscale-quota-guard": {
+    "enabled": true,
+    "PostInvocation": [
+      {
+        "type": "command",
+        "command": "python3 ./scripts/quota_hook.py",
+        "timeout": 5
+      }
+    ]
+  }
+}
