@@ -43,7 +43,12 @@ class TestMcpServer(unittest.TestCase):
         names = [t["name"] for t in list_resp["result"]["tools"]]
         self.assertEqual(
             names,
-            ["tokscale_current_session", "tokscale_quota_forecast", "tokscale_report"],
+            [
+                "tokscale_current_session",
+                "tokscale_quota_forecast",
+                "tokscale_agent_budget",
+                "tokscale_report",
+            ],
         )
 
     def test_current_session_tool_returns_structured_breakdown(self) -> None:
@@ -202,6 +207,96 @@ class TestMcpServer(unittest.TestCase):
         assert resp is not None
         self.assertTrue(resp["result"]["isError"])
         self.assertIn("policy", resp["result"]["content"][0]["text"].lower())
+
+    def test_agent_budget_tool_returns_compact_json_and_planned_assessment(self) -> None:
+        fake_usage = {
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "buckets": [
+                                {
+                                    "id": "gemini-5h",
+                                    "window": "5h",
+                                    "remaining_fraction": 0.80,
+                                    "reset_time": "2026-12-07T19:00:00Z",
+                                }
+                            ],
+                        }
+                    ]
+                },
+            },
+        }
+        fake_hourly = {
+            "entries": [
+                {
+                    "hour": "2026-12-07 15:00",
+                    "models": ["gemini-4-neon"],
+                    "input": 2_000_000,
+                    "output": 50_000,
+                    "cacheRead": 20_000_000,
+                    "cacheWrite": 0,
+                    "cost": 20.0,
+                }
+            ]
+        }
+        fake_models = {
+            "entries": [
+                {
+                    "client": "antigravity-cli",
+                    "sessionId": "sess-abc",
+                    "model": "gemini-4-neon",
+                    "provider": "google",
+                    "input": 200_000,
+                    "output": 5_000,
+                    "cacheRead": 2_000_000,
+                    "cacheWrite": 0,
+                    "reasoning": 5_000,
+                    "messageCount": 10,
+                    "cost": 2.0,
+                }
+            ]
+        }
+
+        def fake_tokscale(subcommand: str, extra_args=(), expect_json=True, timeout=25.0):
+            return fake_hourly if subcommand == "hourly" else fake_models
+
+        with tempfile.TemporaryDirectory() as tmp:
+            server = mcp_server.TokscaleMcpServer(
+                data_dir=Path(tmp),
+                now_fn=lambda: datetime(2026, 12, 7, 15, 30, 0, tzinfo=timezone.utc),
+                local_tz=timezone.utc,
+            )
+            with mock.patch("budget_core.fetch_agy_usage", return_value=fake_usage), mock.patch(
+                "budget_core.run_tokscale_safe", side_effect=fake_tokscale
+            ):
+                resp = server.handle_request(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 6,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "tokscale_agent_budget",
+                            "arguments": {
+                                "conversation_id": "sess-abc",
+                                "model_group": "gemini",
+                                "planned_turns": 20,
+                                "planned_subagents": 2,
+                            },
+                        },
+                    }
+                )
+        assert resp is not None
+        self.assertFalse(resp["result"]["isError"])
+        data = json.loads(resp["result"]["content"][0]["text"])
+        self.assertEqual(data["active_model_group"], "gemini")
+        self.assertEqual(data["budget_mode"], "normal")
+        self.assertTrue(data["guidance"]["can_fan_out_subagents"])
+        self.assertIsNotNone(data["planned_task_assessment"])
+        self.assertTrue(data["planned_task_assessment"]["fits_in_remaining_5h"])
 
 
 if __name__ == "__main__":

@@ -2,8 +2,8 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "tokscale-budget",
   "displayName": "Tokscale Budget",
-  "version": "1.1.0",
-  "description": "Policy-compliant tokscale session analytics, /usage-pro visual dashboard, quota runout forecasting, and live status line tools.",
+  "version": "1.2.0",
+  "description": "Policy-compliant tokscale session analytics, /usage-pro dashboard, model quota-awareness tools, and live status line.",
   "logo": "assets/logo.svg",
   "author": {
     "name": "justadudeinbulgaria",

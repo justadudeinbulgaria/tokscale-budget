@@ -75,6 +75,42 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
         },
     },
     {
+        "name": "tokscale_agent_budget",
+        "description": (
+            "Compact, low-token JSON budget check designed for the AI agent itself to inspect "
+            "remaining 5h/weekly quota, burn rate, predicted runout ETA, estimated tokens/turns left, "
+            "budget_mode directives (normal/conserve/minimal/stop_and_notify), and whether a planned "
+            "multi-turn or multi-subagent task fits safely before reset."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "conversation_id": {
+                    "type": "string",
+                    "description": "Optional active conversation UUID.",
+                },
+                "model_group": {
+                    "type": "string",
+                    "enum": ["gemini", "3p"],
+                    "description": "Model group to inspect (auto-detected from current session if omitted, defaulting to gemini).",
+                },
+                "planned_turns": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Optional estimated turns needed for an upcoming task to check affordability before reset.",
+                    "default": 0,
+                },
+                "planned_subagents": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Optional number of subagents you plan to spawn to check affordability before reset.",
+                    "default": 0,
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "tokscale_report",
         "description": (
             "Run a policy-safe local tokscale report (--offline --client antigravity-cli) for "
@@ -324,10 +360,10 @@ class TokscaleMcpServer:
 
         return self._ok_result(_format_session_report(summary, today_entries))
 
-    def _tool_quota_forecast(self, args: Dict[str, Any]) -> Dict[str, Any]:
+    def _collect_forecasts(
+        self, conv_id: Optional[str], group_filter: str = "all"
+    ) -> Dict[str, Any]:
         now_utc = self.now_fn().astimezone(timezone.utc)
-        conv_id = str(args.get("conversation_id") or "").strip() or budget_core.detect_latest_conversation_id()
-        group_filter = str(args.get("model_group") or "all").lower()
 
         def _get_hourly() -> List[Dict[str, Any]]:
             try:
@@ -418,17 +454,45 @@ class TokscaleMcpServer:
                     local_tz=self.local_tz,
                 )
             )
+        return {
+            "now_utc": now_utc,
+            "forecasts": forecasts,
+            "session": session_summary,
+            "policy_note": policy_note,
+            "snapshots": snapshots,
+        }
 
+    def _tool_quota_forecast(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        conv_id = str(args.get("conversation_id") or "").strip() or budget_core.detect_latest_conversation_id()
+        group_filter = str(args.get("model_group") or "all").lower()
+        collected = self._collect_forecasts(conv_id=conv_id, group_filter=group_filter)
         return self._ok_result(
             _format_forecast_report(
-                forecasts,
-                session_summary,
-                policy_note,
-                snapshots=snapshots,
-                now_utc=now_utc,
+                collected["forecasts"],
+                collected["session"],
+                collected["policy_note"],
+                snapshots=collected["snapshots"],
+                now_utc=collected["now_utc"],
                 local_tz=self.local_tz,
             )
         )
+
+    def _tool_agent_budget(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        conv_id = str(args.get("conversation_id") or "").strip() or budget_core.detect_latest_conversation_id()
+        collected = self._collect_forecasts(conv_id=conv_id, group_filter="all")
+        session = collected["session"]
+        explicit_group = str(args.get("model_group") or "").strip().lower()
+        active_group = explicit_group or (session or {}).get("model_group") or "gemini"
+        planned_turns = int(args.get("planned_turns") or 0)
+        planned_subagents = int(args.get("planned_subagents") or 0)
+        payload = budget_core.build_agent_budget(
+            forecasts=collected["forecasts"],
+            active_group=active_group,
+            current_session=session,
+            planned_turns=planned_turns,
+            planned_subagents=planned_subagents,
+        )
+        return self._ok_result(json.dumps(payload, indent=2))
 
     def _tool_report(self, args: Dict[str, Any]) -> Dict[str, Any]:
         view = str(args.get("view") or "models").strip().lower()
@@ -510,6 +574,8 @@ class TokscaleMcpServer:
                     result = self._tool_current_session(tool_args)
                 elif tool_name == "tokscale_quota_forecast":
                     result = self._tool_quota_forecast(tool_args)
+                elif tool_name == "tokscale_agent_budget":
+                    result = self._tool_agent_budget(tool_args)
                 elif tool_name == "tokscale_report":
                     result = self._tool_report(tool_args)
                 else:

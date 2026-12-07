@@ -471,5 +471,86 @@ class TestVisualAndWhatIfHelpers(unittest.TestCase):
             self.assertEqual(found, str(fake_bin))
 
 
+class TestAgentBudgetDecisionEngine(unittest.TestCase):
+    def test_normal_budget_mode_and_affordable_planned_task(self) -> None:
+        fc_5h = {
+            "id": "gemini-5h",
+            "model_group": "gemini",
+            "window": "5h",
+            "remaining_fraction": 0.85,
+            "remaining_pct": 85.0,
+            "used_pct": 15.0,
+            "reset_time": "2026-12-07T23:00:00Z",
+            "reset_in_seconds": 12000,
+            "reset_in_human": "3h 20m",
+            "burn_rate_pct_per_hour": 6.0,
+            "safe_max_burn_pct_per_hour": 25.5,
+            "will_run_out_before_reset": False,
+            "early_window": False,
+            "time_to_exhaustion_human": "14h 10m",
+            "projected_remaining_at_reset_pct": 65.0,
+            "risk": "safe",
+            "implied_pool_usd": 200.0,
+            "estimated_usd_remaining": 170.0,
+            "estimated_total_tokens_remaining": 400_000_000,
+            "estimated_fresh_tokens_remaining": 20_000_000,
+            "estimated_turns_remaining": 1700,
+            "confidence": "high",
+        }
+        sess = {"session_id": "s1", "model_group": "gemini", "cost_usd": 2.0, "message_count": 20, "total_tokens": 5_000_000, "fresh_tokens": 250_000, "cache_hit_rate_pct": 95.0}
+        budget = budget_core.build_agent_budget(
+            forecasts=[fc_5h],
+            active_group="gemini",
+            current_session=sess,
+            planned_turns=30,
+            planned_subagents=2,
+        )
+        self.assertEqual(budget["budget_mode"], "normal")
+        self.assertTrue(budget["guidance"]["can_fan_out_subagents"])
+        self.assertEqual(budget["guidance"]["recommended_subagent_model"], "inherit")
+        self.assertFalse(budget["guidance"]["recommend_compact"])
+        self.assertTrue(budget["planned_task_assessment"]["fits_in_remaining_5h"])
+        self.assertGreater(budget["planned_task_assessment"]["estimated_quota_pct_needed"], 0.0)
+
+    def test_critical_runout_switches_to_minimal_mode_and_blocks_fanout(self) -> None:
+        fc_5h = {
+            "id": "gemini-5h",
+            "model_group": "gemini",
+            "window": "5h",
+            "remaining_fraction": 0.12,
+            "remaining_pct": 12.0,
+            "used_pct": 88.0,
+            "reset_time": "2026-12-07T23:00:00Z",
+            "reset_in_seconds": 9000,
+            "reset_in_human": "2h 30m",
+            "burn_rate_pct_per_hour": 24.0,
+            "safe_max_burn_pct_per_hour": 4.8,
+            "will_run_out_before_reset": True,
+            "early_window": False,
+            "time_to_exhaustion_human": "30m",
+            "projected_remaining_at_reset_pct": 0.0,
+            "risk": "critical",
+            "implied_pool_usd": 100.0,
+            "estimated_usd_remaining": 12.0,
+            "estimated_total_tokens_remaining": 20_000_000,
+            "estimated_fresh_tokens_remaining": 1_000_000,
+            "estimated_turns_remaining": 40,
+            "confidence": "high",
+        }
+        sess = {"session_id": "s1", "model_group": "gemini", "cost_usd": 6.0, "message_count": 20, "total_tokens": 10_000_000, "fresh_tokens": 500_000, "cache_hit_rate_pct": 90.0}
+        budget = budget_core.build_agent_budget(
+            forecasts=[fc_5h],
+            active_group="gemini",
+            current_session=sess,
+            planned_turns=50,
+            planned_subagents=3,
+        )
+        self.assertEqual(budget["budget_mode"], "minimal")
+        self.assertFalse(budget["guidance"]["can_fan_out_subagents"])
+        self.assertEqual(budget["guidance"]["recommended_subagent_model"], "flash_lite")
+        self.assertTrue(budget["guidance"]["recommend_compact"])
+        self.assertFalse(budget["planned_task_assessment"]["fits_in_remaining_5h"])
+
+
 if __name__ == "__main__":
     unittest.main()

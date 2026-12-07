@@ -5,8 +5,8 @@ Policy-compliant [`tokscale`](https://github.com/junhoyeo/tokscale) integration 
 - **Upgraded `/usage` Experience (`/usage-pro` & `agy-usage --watch`)** — visual progress bars for `5h` and `weekly` quotas per model group, local-timezone reset clocks, burn-rate trend sparklines (`▂▁▂▃█`), active-pace runout prediction, empirical remaining tokens/USD/turns, **What-If Quota Stretch** (`/compact`, `/effort`, lighter model), active session card, and top sessions today.
 - **Live TUI Status Line (`statusLine`)** — ~30ms footer stacked directly below `agy`'s built-in status bar with mini quota progress bar, cache-hit %, session cost, and runout warnings.
 - **Optional Dynamic Terminal Window Title (`title`)** — shows live agent state, project name, `5h` quota/runout status, and cost in your terminal tab even when unfocused.
-- **Zero-Dependency Stdio MCP Server** — exposes `tokscale_current_session`, `tokscale_quota_forecast`, and `tokscale_report` directly to the agent.
-- **Zero-Token Low-Quota Hook (`PostInvocation`)** — emits a user-only inline markdown warning (`systemMessage: ""`, **0 model tokens**) when burn pace threatens to exhaust quota before reset.
+- **Zero-Dependency Stdio MCP Server** — exposes `tokscale_current_session`, `tokscale_quota_forecast`, `tokscale_agent_budget` (compact model self-query + task affordability check), and `tokscale_report` directly to the agent.
+- **Model Quota-Awareness Skill (`quota-awareness`) & Predictive Hook (`PostInvocation`)** — lets the agent self-check remaining quota and predicted runout ETA before fanning out subagents or long loops, and stays silent (0 tokens) while safe while injecting a compact ~35-token predictive alert to both user and model if pacing to run out before reset (`TOKSCALE_HOOK_NOTIFY_MODEL=0` to keep user-only).
 - **Root / Administrator-Aware Automated Installers** — one-command installers for macOS, Linux, WSL (`install.sh`), and Windows (`install.ps1`).
 
 ```text
@@ -107,6 +107,7 @@ Google Antigravity's [Terms of Service](https://antigravity.google/terms) permit
 
 ### Inside Antigravity CLI (`agy`)
 - `/usage-pro` — renders the full visual quota panel (progress bars, local reset clocks, burn-rate sparkline, tokens/turns left, What-If Quota Stretch, active session, top sessions today)
+- `/quota-awareness` *(also auto-triggered by the agent before expensive fan-outs)* — queries compact remaining quota + runout prediction via `tokscale_agent_budget` and adapts subagent/token pacing (`normal` / `conserve` / `minimal` / `stop_and_notify`)
 - `/tokscale` or `/tokscale forecast` — structured quota & token runout forecast
 - `/tokscale session` — current session tokens, cache hit %, reasoning tokens, and cost
 - `/tokscale today` / `/tokscale week` / `/tokscale hourly` — safe local `tokscale` tables
@@ -135,6 +136,7 @@ npx tokscale@latest --offline --client antigravity-cli
 | :--- | :--- |
 | `tokscale_current_session` | Current Antigravity CLI session tokens, fresh tokens, cache hit %, reasoning, and cost. |
 | `tokscale_quota_forecast` | Official `agy usage --json` + local snapshot burn rate + visual bars + local reset clocks + burn sparkline + What-If Quota Stretch. |
+| `tokscale_agent_budget` | Compact low-token JSON for the agent itself: remaining quota, burn rate, predicted runout ETA, `budget_mode` directives, and `planned_turns` / `planned_subagents` affordability assessment. |
 | `tokscale_report` | Allowlisted local `tokscale` views (`models`, `hourly`, `monthly`, `time-metrics`) in `--light` or `--json`. |
 
 ### Configuration Environment Variables
@@ -144,6 +146,7 @@ npx tokscale@latest --offline --client antigravity-cli
 | `TOKSCALE_CMD` | Override the `tokscale` executable (auto-detects global `tokscale`, then cached `npx` binary, else `npx --yes tokscale@latest`). |
 | `TOKSCALE_FORCE_NPX` | Set to `1` to bypass cached `_npx` binary resolution and always invoke `npx --yes tokscale@latest`. |
 | `TOKSCALE_STATUSLINE_BAR` | Set to `0` to hide the mini quota progress bar in `statusLine`. |
+| `TOKSCALE_HOOK_NOTIFY_MODEL` | Set to `0` to mute model-visible predictive runout messages in `PostInvocation` (keeps user-only `user_markdown` banner at 0 model tokens). |
 | `TOKSCALE_BUDGET_DATA_DIR` | Override local snapshot/cache directory (default: `~/.gemini/antigravity-cli/tokscale-budget`). |
 
 ---

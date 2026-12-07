@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -59,9 +60,15 @@ def evaluate_post_invocation(
     data_dir: Optional[Path] = None,
     now: Optional[datetime] = None,
     spawn_refresh: bool = True,
+    notify_model: Optional[bool] = None,
 ) -> Dict[str, Any]:
     now_utc = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     resolved_dir = Path(data_dir) if data_dir else budget_core.get_data_dir()
+    should_notify_model = (
+        notify_model
+        if notify_model is not None
+        else os.environ.get("TOKSCALE_HOOK_NOTIFY_MODEL", "1").strip() != "0"
+    )
     conv_id = str(hook_input.get("conversationId") or "")
     model_name = str(hook_input.get("modelName") or "")
     active_group = budget_core.classify_model_group(model_name)
@@ -87,6 +94,7 @@ def evaluate_post_invocation(
     alert_path = resolved_dir / "alert_state.json"
     alert_state = _load_alert_state(alert_path)
     alerts: List[str] = []
+    model_notes: List[str] = []
     state_dirty = False
 
     for b in buckets:
@@ -124,13 +132,25 @@ def evaluate_post_invocation(
             alerts.append(
                 f"**`{bid}`** is at **0.0%** remaining (resets in {fc['reset_in_human']})."
             )
+            model_notes.append(
+                f"{bid} exhausted (0% left, resets in {fc['reset_in_human']}); pause non-essential work and inform user."
+            )
         else:
             est_tok = ""
             if fc.get("estimated_fresh_tokens_remaining") is not None:
                 est_tok = f", ~{budget_core.format_tokens(fc['estimated_fresh_tokens_remaining'])} fresh tok left"
+            est_turns = ""
+            if fc.get("estimated_turns_remaining") is not None:
+                est_turns = f", ~{fc['estimated_turns_remaining']:,} turns est"
             alerts.append(
                 f"**`{bid}`** is at **{fc['remaining_pct']:.1f}%** — pacing to **run out in ~{fc['time_to_exhaustion_human']}** "
-                f"(reset in {fc['reset_in_human']}{est_tok}). Consider `/compact`, lowering `/effort`, or `/tokscale forecast`."
+                f"(reset in {fc['reset_in_human']}{est_tok}). Consider `/compact`, lowering `/effort`, or `/usage-pro`."
+            )
+            mode = "minimal" if risk == "critical" else "conserve"
+            model_notes.append(
+                f"{bid} at {fc['remaining_pct']:.1f}% remaining, pacing to run out in ~{fc['time_to_exhaustion_human']} "
+                f"(reset in {fc['reset_in_human']}{est_tok}{est_turns}); switch to {mode} mode: avoid subagent fan-out, "
+                f"batch reads, and suggest /compact or lower /effort."
             )
 
     if state_dirty:
@@ -143,11 +163,16 @@ def evaluate_post_invocation(
         return {}
 
     md = "> [!WARNING]\n> **Tokscale Quota Alert:** " + " ".join(alerts)
+    model_msg = (
+        "[tokscale-budget predictive alert] " + " ".join(model_notes)
+        if should_notify_model
+        else ""
+    )
     return {
         "injectSteps": [
             {
                 "systemMessage": {
-                    "systemMessage": "",
+                    "systemMessage": model_msg,
                     "metadata": {"user_markdown": md},
                 }
             }

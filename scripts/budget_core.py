@@ -886,6 +886,170 @@ def summarize_top_sessions(
     return summaries[:limit]
 
 
+def _compact_bucket_for_agent(fc: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    if not fc:
+        return None
+    return {
+        "id": fc.get("id"),
+        "window": fc.get("window"),
+        "risk": fc.get("risk"),
+        "remaining_pct": fc.get("remaining_pct"),
+        "reset_in_human": fc.get("reset_in_human"),
+        "reset_in_seconds": fc.get("reset_in_seconds"),
+        "reset_time": fc.get("reset_time"),
+        "burn_rate_pct_per_hour": fc.get("burn_rate_pct_per_hour"),
+        "safe_max_burn_pct_per_hour": fc.get("safe_max_burn_pct_per_hour"),
+        "will_run_out_before_reset": fc.get("will_run_out_before_reset"),
+        "early_window": fc.get("early_window", False),
+        "time_to_exhaustion_human": fc.get("time_to_exhaustion_human"),
+        "projected_remaining_at_reset_pct": fc.get("projected_remaining_at_reset_pct"),
+        "estimated_total_tokens_remaining": fc.get("estimated_total_tokens_remaining"),
+        "estimated_fresh_tokens_remaining": fc.get("estimated_fresh_tokens_remaining"),
+        "estimated_turns_remaining": fc.get("estimated_turns_remaining"),
+        "estimated_usd_remaining": fc.get("estimated_usd_remaining"),
+        "confidence": fc.get("confidence"),
+    }
+
+
+def build_agent_budget(
+    forecasts: Sequence[Dict[str, Any]],
+    active_group: str = "gemini",
+    current_session: Optional[Dict[str, Any]] = None,
+    planned_turns: int = 0,
+    planned_subagents: int = 0,
+) -> Dict[str, Any]:
+    group_forecasts = [f for f in forecasts if f.get("model_group") == active_group]
+    if not group_forecasts:
+        group_forecasts = list(forecasts)
+
+    fc_5h = next((f for f in group_forecasts if f.get("window") == "5h"), None)
+    fc_wk = next((f for f in group_forecasts if f.get("window") == "weekly"), None)
+
+    rank_map = {"idle": 0, "safe": 0, "warning": 1, "critical": 2, "exhausted": 3}
+    worst_risk = "safe"
+    for f in (fc_5h, fc_wk):
+        if f and rank_map.get(str(f.get("risk")), 0) > rank_map.get(worst_risk, 0):
+            worst_risk = str(f.get("risk"))
+
+    rem_5h = float(fc_5h.get("remaining_pct", 100.0)) if fc_5h else 100.0
+    runout_5h = bool(fc_5h.get("will_run_out_before_reset")) if fc_5h else False
+    runout_wk = bool(fc_wk.get("will_run_out_before_reset")) if fc_wk else False
+
+    if worst_risk == "exhausted":
+        budget_mode = "stop_and_notify"
+        can_fan_out = False
+        subagent_model = "flash_lite"
+        recommend_compact = True
+        action_summary = (
+            "Active model-group quota is exhausted. Pause non-essential work, report reset time to the user, "
+            "and offer to switch model groups or wait for reset."
+        )
+    elif worst_risk == "critical":
+        budget_mode = "minimal"
+        can_fan_out = False
+        subagent_model = "flash_lite"
+        recommend_compact = True
+        tte = (fc_5h or fc_wk or {}).get("time_to_exhaustion_human") or "soon"
+        rst = (fc_5h or fc_wk or {}).get("reset_in_human") or "later"
+        action_summary = (
+            f"Critical quota pressure (pacing to exhaust in ~{tte}, reset in {rst}). "
+            f"Do not fan out subagents; keep tool calls minimal, checkpoint work, and recommend /compact or lower /effort."
+        )
+    elif worst_risk == "warning" or rem_5h < 30.0:
+        budget_mode = "conserve"
+        can_fan_out = (rem_5h >= 25.0) and (not runout_5h) and (not runout_wk)
+        subagent_model = "flash"
+        recommend_compact = True
+        action_summary = (
+            "Conserve quota: prefer flash/flash_lite for mechanical subagents, batch read/search calls, "
+            "and suggest /compact at natural milestones."
+        )
+    else:
+        budget_mode = "normal"
+        can_fan_out = True
+        subagent_model = "inherit"
+        recommend_compact = False
+        action_summary = "Quota is healthy; proceed normally."
+
+    compact_session: Optional[Dict[str, Any]] = None
+    avg_turn_cost: Optional[float] = None
+    if current_session:
+        msgs = int(current_session.get("message_count") or 0)
+        cost = float(current_session.get("cost_usd") or 0.0)
+        if msgs > 0 and cost > 0:
+            avg_turn_cost = cost / msgs
+        compact_session = {
+            "session_id": current_session.get("session_id"),
+            "total_tokens": current_session.get("total_tokens"),
+            "fresh_tokens": current_session.get("fresh_tokens"),
+            "cache_hit_rate_pct": current_session.get("cache_hit_rate_pct"),
+            "message_count": msgs,
+            "cost_usd": round(cost, 4),
+            "avg_cost_per_turn": round(avg_turn_cost, 4) if avg_turn_cost is not None else None,
+        }
+
+    assessment: Optional[Dict[str, Any]] = None
+    p_turns = max(0, int(planned_turns or 0))
+    p_subs = max(0, int(planned_subagents or 0))
+    if (p_turns > 0 or p_subs > 0) and fc_5h is not None:
+        effective_turns = p_turns + (p_subs * 8)
+        est_turns_rem = fc_5h.get("estimated_turns_remaining")
+        pool_usd = fc_5h.get("implied_pool_usd")
+        pct_needed: Optional[float] = None
+
+        if est_turns_rem is not None and est_turns_rem > 0 and rem_5h > 0:
+            pct_needed = (effective_turns / float(est_turns_rem)) * rem_5h
+        elif pool_usd and pool_usd > 0 and avg_turn_cost and avg_turn_cost > 0:
+            pct_needed = ((effective_turns * avg_turn_cost) / float(pool_usd)) * 100.0
+
+        if pct_needed is not None:
+            rem_after = max(0.0, rem_5h - pct_needed)
+            fits = (pct_needed <= rem_5h * 0.85) and (worst_risk != "exhausted")
+            if fits:
+                rec = (
+                    f"Fits in 5h budget (~{pct_needed:.1f}% needed, ~{rem_after:.1f}% left after)."
+                )
+            else:
+                rec = (
+                    f"Likely exceeds safe 5h margin (~{pct_needed:.1f}% needed vs {rem_5h:.1f}% remaining). "
+                    f"Reduce subagent count, use '{subagent_model}', or checkpoint before starting."
+                )
+            assessment = {
+                "planned_turns": p_turns,
+                "planned_subagents": p_subs,
+                "effective_turns_estimated": effective_turns,
+                "estimated_quota_pct_needed": round(pct_needed, 2),
+                "estimated_remaining_after_pct": round(rem_after, 2),
+                "fits_in_remaining_5h": fits,
+                "recommendation": rec,
+            }
+        else:
+            assessment = {
+                "planned_turns": p_turns,
+                "planned_subagents": p_subs,
+                "effective_turns_estimated": effective_turns,
+                "estimated_quota_pct_needed": None,
+                "estimated_remaining_after_pct": None,
+                "fits_in_remaining_5h": budget_mode == "normal",
+                "recommendation": "Not enough local spend calibrated yet for turn-cost math; follow budget_mode guidance.",
+            }
+
+    return {
+        "active_model_group": active_group,
+        "budget_mode": budget_mode,
+        "active_5h": _compact_bucket_for_agent(fc_5h),
+        "active_weekly": _compact_bucket_for_agent(fc_wk),
+        "current_session": compact_session,
+        "guidance": {
+            "can_fan_out_subagents": can_fan_out,
+            "recommended_subagent_model": subagent_model,
+            "recommend_compact": recommend_compact,
+            "action_summary": action_summary,
+        },
+        "planned_task_assessment": assessment,
+    }
+
+
 def forecast_bucket(
     bucket: Dict[str, Any],
     now: Optional[datetime] = None,
