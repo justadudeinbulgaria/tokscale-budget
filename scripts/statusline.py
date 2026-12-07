@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import time
 from datetime import datetime, timezone, tzinfo
@@ -83,17 +84,26 @@ def _session_segment(
 
 
 def _format_bucket_segment(
-    label: str, fc: Dict[str, Any], compact: bool, show_tokens: bool = True
+    label: str,
+    fc: Dict[str, Any],
+    compact: bool,
+    show_tokens: bool = True,
+    show_bar: bool = False,
 ) -> str:
     rem_pct = fc["remaining_pct"]
     risk = fc["risk"]
     rst = fc["reset_in_human"]
+    bar_str = (
+        f"[{budget_core.render_progress_bar(fc['remaining_fraction'], width=8)}] "
+        if show_bar and not compact
+        else ""
+    )
 
     if risk == "exhausted":
-        return f"{BOLD}{RED}⚠ {label} 0.0% EXHAUSTED (rst {rst}){RESET}"
+        return f"{BOLD}{RED}⚠ {label} {bar_str}0.0% EXHAUSTED (rst {rst}){RESET}"
 
     if risk == "idle":
-        return f"{GREEN}{label} {rem_pct:.0f}%{RESET}"
+        return f"{GREEN}{label} {bar_str}{rem_pct:.0f}%{RESET}"
 
     if fc["will_run_out_before_reset"]:
         color = f"{BOLD}{RED}" if risk == "critical" else YELLOW
@@ -105,7 +115,7 @@ def _format_bucket_segment(
                 est_part = f" · ~{budget_core.format_tokens(tok_rem)} tok"
         if compact:
             return f"{color}⚠ {label} {rem_pct:.1f}% RUNOUT ~{tte}{RESET}"
-        return f"{color}⚠ {label} {rem_pct:.1f}% RUNOUT ~{tte} (rst {rst}{est_part}){RESET}"
+        return f"{color}⚠ {label} {bar_str}{rem_pct:.1f}% RUNOUT ~{tte} (rst {rst}{est_part}){RESET}"
 
     color = YELLOW if risk == "warning" else GREEN
     if compact:
@@ -120,7 +130,7 @@ def _format_bucket_segment(
         turns = fc.get("estimated_turns_remaining")
         if turns is not None and turns > 0:
             extras.append(f"~{turns}t")
-    return f"{color}{label} {rem_pct:.1f}%{RESET} {DIM}({' · '.join(extras)}){RESET}"
+    return f"{color}{label} {bar_str}{rem_pct:.1f}%{RESET} {DIM}({' · '.join(extras)}){RESET}"
 
 
 def render_statusline(
@@ -232,7 +242,10 @@ def render_statusline(
             current_session=cached_session,
             local_tz=local_tz,
         )
-        segments.append(_format_bucket_segment("5h", fc_5h, compact=compact, show_tokens=True))
+        bar_enabled = os.environ.get("TOKSCALE_STATUSLINE_BAR", "1") != "0" and width >= 115
+        segments.append(
+            _format_bucket_segment("5h", fc_5h, compact=compact, show_tokens=True, show_bar=bar_enabled)
+        )
 
     if "weekly" in active_buckets:
         fc_wk = budget_core.forecast_bucket(

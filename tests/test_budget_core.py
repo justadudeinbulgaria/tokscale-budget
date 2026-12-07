@@ -388,5 +388,88 @@ class TestForecastingEngine(unittest.TestCase):
         self.assertEqual(len(summary["models"]), 2)
 
 
+class TestVisualAndWhatIfHelpers(unittest.TestCase):
+    def test_progress_bar_renders_expected_fill(self) -> None:
+        self.assertEqual(budget_core.render_progress_bar(1.0, width=10), "██████████")
+        self.assertEqual(budget_core.render_progress_bar(0.0, width=10), "░░░░░░░░░░")
+        self.assertEqual(budget_core.render_progress_bar(0.5, width=10), "█████░░░░░")
+        self.assertEqual(budget_core.render_progress_bar(0.5, width=10, ascii_only=True), "#####-----")
+
+    def test_burn_sparkline_reflects_increasing_burn_rates(self) -> None:
+        base = datetime(2026, 12, 7, 15, 0, 0, tzinfo=timezone.utc)
+        reset = "2026-12-07T19:00:00Z"
+        snaps = [
+            {"ts": (base + timedelta(minutes=0)).timestamp(), "buckets": {"gemini-5h": {"remaining_fraction": 0.90, "reset_time": reset}}},
+            {"ts": (base + timedelta(minutes=10)).timestamp(), "buckets": {"gemini-5h": {"remaining_fraction": 0.89, "reset_time": reset}}},
+            {"ts": (base + timedelta(minutes=20)).timestamp(), "buckets": {"gemini-5h": {"remaining_fraction": 0.87, "reset_time": reset}}},
+            {"ts": (base + timedelta(minutes=30)).timestamp(), "buckets": {"gemini-5h": {"remaining_fraction": 0.82, "reset_time": reset}}},
+            {"ts": (base + timedelta(minutes=40)).timestamp(), "buckets": {"gemini-5h": {"remaining_fraction": 0.72, "reset_time": reset}}},
+        ]
+        spark = budget_core.compute_burn_sparkline(snaps, "gemini-5h", reset, bins=4)
+        self.assertEqual(len(spark), 4)
+        self.assertEqual(spark[-1], "█")
+        self.assertNotEqual(spark[0], "█")
+
+    def test_what_if_scenarios_project_more_turns_for_compact_and_lighter_model(self) -> None:
+        fc = {
+            "id": "gemini-5h",
+            "model_group": "gemini",
+            "remaining_fraction": 0.50,
+            "estimated_usd_remaining": 100.0,
+            "estimated_turns_remaining": 100,
+            "burn_rate_pct_per_hour": 25.0,
+        }
+        sess = {"cost_usd": 10.0, "message_count": 10, "cache_hit_rate_pct": 60.0}
+        scenarios = budget_core.estimate_what_if_scenarios(fc, sess)
+        self.assertGreaterEqual(len(scenarios), 3)
+        by_key = {s["key"]: s for s in scenarios}
+        self.assertGreater(by_key["compact"]["estimated_turns_remaining"], 100)
+        self.assertGreater(by_key["lower_effort"]["estimated_turns_remaining"], 100)
+        self.assertGreater(
+            by_key["lighter_model"]["estimated_turns_remaining"],
+            by_key["compact"]["estimated_turns_remaining"],
+        )
+
+    def test_format_local_reset_time_formats_same_day_and_multi_day(self) -> None:
+        tz = timezone(timedelta(hours=2))
+        now = datetime(2026, 12, 7, 15, 0, 0, tzinfo=timezone.utc)
+        same_day = budget_core.format_local_reset_time("2026-12-07T19:19:16Z", now=now, local_tz=tz)
+        self.assertIn("21:19", same_day)
+        next_week = budget_core.format_local_reset_time("2026-12-14T14:19:16Z", now=now, local_tz=tz)
+        self.assertIn("Dec 14", next_week)
+        self.assertIn("16:19", next_week)
+
+    def test_summarize_top_sessions_sorts_by_cost_and_aggregates_models(self) -> None:
+        entries = [
+            {"sessionId": "s1", "model": "gemini-4-neon", "input": 100, "output": 10, "cacheRead": 900, "cacheWrite": 0, "reasoning": 5, "messageCount": 2, "cost": 1.0},
+            {"sessionId": "s1", "model": "gemini-4-hydrogen", "input": 50, "output": 5, "cacheRead": 100, "cacheWrite": 0, "reasoning": 0, "messageCount": 1, "cost": 0.5},
+            {"sessionId": "s2", "model": "gemini-4-neon", "input": 500, "output": 50, "cacheRead": 5000, "cacheWrite": 0, "reasoning": 20, "messageCount": 10, "cost": 4.2},
+        ]
+        top = budget_core.summarize_top_sessions(entries, limit=5)
+        self.assertEqual(len(top), 2)
+        self.assertEqual(top[0]["session_id"], "s2")
+        self.assertEqual(top[1]["session_id"], "s1")
+        self.assertAlmostEqual(top[1]["cost_usd"], 1.5, places=4)
+
+    def test_detached_popen_kwargs_uses_creationflags_on_windows(self) -> None:
+        win_kwargs = budget_core.detached_popen_kwargs(os_name="nt")
+        self.assertNotIn("start_new_session", win_kwargs)
+        self.assertIn("creationflags", win_kwargs)
+        self.assertTrue(win_kwargs["creationflags"] & 0x08000000)  # CREATE_NO_WINDOW
+
+        posix_kwargs = budget_core.detached_popen_kwargs(os_name="posix")
+        self.assertTrue(posix_kwargs.get("start_new_session"))
+        self.assertNotIn("creationflags", posix_kwargs)
+
+    def test_resolves_cached_npx_tokscale_binary_before_slow_npx_network_check(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_bin = Path(tmp) / ".npm" / "_npx" / "abc123" / "node_modules" / ".bin" / "tokscale"
+            fake_bin.parent.mkdir(parents=True, exist_ok=True)
+            fake_bin.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+            fake_bin.chmod(0o755)
+            found = budget_core.find_cached_npx_tokscale(home_dir=Path(tmp))
+            self.assertEqual(found, str(fake_bin))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timezone, tzinfo
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
@@ -159,8 +160,11 @@ def _format_forecast_report(
     forecasts: List[Dict[str, Any]],
     session: Optional[Dict[str, Any]],
     policy_note: str,
+    snapshots: Optional[List[Dict[str, Any]]] = None,
+    now_utc: Optional[datetime] = None,
+    local_tz: Optional[tzinfo] = None,
 ) -> str:
-    lines = ["## Antigravity Quota & Token Runout Forecast (Official `agy usage` + Local `tokscale`)"]
+    lines = ["## Antigravity `/usage+` Quota & Token Runout Forecast (Official `agy usage` + Local `tokscale`)"]
     if session:
         lines.append(
             f"- **Active Session** (`{session['session_id']}`): "
@@ -171,7 +175,21 @@ def _format_forecast_report(
         )
     lines.append("")
 
+    # Compact visual overview panel (similar to an upgraded /usage TUI)
+    lines.append("```text")
+    for fc in forecasts:
+        bar = budget_core.render_progress_bar(fc["remaining_fraction"], width=20)
+        rst_local = budget_core.format_local_reset_time(fc.get("reset_time"), now=now_utc, local_tz=local_tz)
+        tag = "RUNOUT" if fc["will_run_out_before_reset"] else fc["risk"].upper()
+        lines.append(
+            f"{fc['id']:<14} [{bar}] {fc['remaining_pct']:5.1f}% left  "
+            f"[{tag:<9}]  rst {rst_local} ({fc['reset_in_human']})"
+        )
+    lines.append("```")
+    lines.append("")
+
     recommendations: List[str] = []
+    what_if_blocks: List[Dict[str, Any]] = []
     for fc in forecasts:
         risk_badge = {
             "idle": "IDLE (100%)",
@@ -184,14 +202,21 @@ def _format_forecast_report(
         lines.append(f"### `{fc['id']}` — {fc['group_name']} ({fc['window']}) [{risk_badge}]")
         lines.append(f"- **Remaining**: **{fc['remaining_pct']:.1f}%** (used {fc['used_pct']:.1f}%)")
         if fc["reset_time"]:
-            lines.append(f"- **Resets in**: {fc['reset_in_human']} (`{fc['reset_time']}`)")
+            rst_local = budget_core.format_local_reset_time(fc.get("reset_time"), now=now_utc, local_tz=local_tz)
+            lines.append(f"- **Resets in**: {fc['reset_in_human']} ({rst_local} / `{fc['reset_time']}`)")
         else:
             lines.append("- **Resets in**: starts on first use")
 
         if fc["risk"] not in ("idle", "exhausted"):
+            spark = (
+                budget_core.compute_burn_sparkline(snapshots, fc["id"], fc.get("reset_time"), bins=12)
+                if snapshots
+                else ""
+            )
+            spark_suffix = f", trend `{spark}`" if spark else ""
             lines.append(
                 f"- **Burn Rate**: {fc['burn_rate_pct_per_hour']:.2f}%/hr "
-                f"(source: `{fc['burn_rate_source']}`, safe max pace: {fc['safe_max_burn_pct_per_hour']}%/hr)"
+                f"(source: `{fc['burn_rate_source']}`, safe max pace: {fc['safe_max_burn_pct_per_hour']}%/hr{spark_suffix})"
             )
             if fc.get("early_window"):
                 lines.append(
@@ -219,10 +244,22 @@ def _format_forecast_report(
             if fc["estimated_turns_remaining"] is not None:
                 lines.append(f"- **Estimated Similar Turns Left (current session pace)**: ~{fc['estimated_turns_remaining']:,}")
 
+            if fc["window"] == "5h" and not what_if_blocks:
+                what_if_blocks = budget_core.estimate_what_if_scenarios(fc, session)
+
         if fc["will_run_out_before_reset"] or fc["risk"] in ("warning", "critical"):
             recommendations.append(
                 f"`{fc['id']}` is pacing to exhaust before reset — consider `/compact` to shrink context, "
                 f"lowering `/effort`, or switching to a lighter model in the same group."
+            )
+        lines.append("")
+
+    if what_if_blocks:
+        lines.append("### What-If Quota Stretch (5h window)")
+        for sc in what_if_blocks:
+            lines.append(
+                f"- **{sc['label']}**: ~**{sc['estimated_turns_remaining']:,}** turns "
+                f"(+{sc['extra_turns_gained']:,}, {sc['note']})"
             )
         lines.append("")
 
@@ -237,7 +274,7 @@ def _format_forecast_report(
         lines.append("")
 
     lines.append("```json")
-    lines.append(json.dumps({"forecasts": forecasts, "session": session}, indent=2))
+    lines.append(json.dumps({"forecasts": forecasts, "session": session, "what_if": what_if_blocks}, indent=2))
     lines.append("```")
     return "\n".join(lines)
 
@@ -247,9 +284,11 @@ class TokscaleMcpServer:
         self,
         data_dir: Optional[Path] = None,
         now_fn: Optional[Callable[[], datetime]] = None,
+        local_tz: Optional[tzinfo] = None,
     ) -> None:
         self.data_dir = Path(data_dir) if data_dir else budget_core.get_data_dir()
         self.now_fn = now_fn or (lambda: datetime.now(timezone.utc))
+        self.local_tz = local_tz
 
     def _tool_current_session(self, args: Dict[str, Any]) -> Dict[str, Any]:
         conv_id = str(args.get("conversation_id") or "").strip() or budget_core.detect_latest_conversation_id()
@@ -290,27 +329,36 @@ class TokscaleMcpServer:
         conv_id = str(args.get("conversation_id") or "").strip() or budget_core.detect_latest_conversation_id()
         group_filter = str(args.get("model_group") or "all").lower()
 
-        usage_payload = budget_core.fetch_agy_usage()
-        buckets, policy_note = budget_core.normalize_agy_usage_buckets(usage_payload)
+        def _get_hourly() -> List[Dict[str, Any]]:
+            try:
+                hourly_data = budget_core.run_tokscale_safe("hourly", ["--json", "--week"], expect_json=True)
+                if isinstance(hourly_data, dict) and isinstance(hourly_data.get("entries"), list):
+                    return hourly_data["entries"]
+            except Exception:  # noqa: BLE001
+                pass
+            return []
 
-        hourly_entries: List[Dict[str, Any]] = []
-        try:
-            hourly_data = budget_core.run_tokscale_safe("hourly", ["--json", "--week"], expect_json=True)
-            if isinstance(hourly_data, dict) and isinstance(hourly_data.get("entries"), list):
-                hourly_entries = hourly_data["entries"]
-        except Exception:  # noqa: BLE001
-            pass
-
-        session_summary: Optional[Dict[str, Any]] = None
-        if conv_id:
+        def _get_session() -> Optional[Dict[str, Any]]:
+            if not conv_id:
+                return None
             try:
                 models_data = budget_core.run_tokscale_safe(
                     "models", ["--group-by", "session,model", "--json", "--week"], expect_json=True
                 )
                 entries = models_data.get("entries") if isinstance(models_data, dict) else []
-                session_summary = budget_core.summarize_session_entries(entries or [], conv_id)
+                return budget_core.summarize_session_entries(entries or [], conv_id)
             except Exception:  # noqa: BLE001
-                pass
+                return None
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            f_usage = pool.submit(budget_core.fetch_agy_usage)
+            f_hourly = pool.submit(_get_hourly)
+            f_sess = pool.submit(_get_session)
+            usage_payload = f_usage.result()
+            hourly_entries = f_hourly.result()
+            session_summary = f_sess.result()
+
+        buckets, policy_note = budget_core.normalize_agy_usage_buckets(usage_payload)
 
         store = budget_core.SnapshotStore(self.data_dir)
         store.record(
@@ -367,10 +415,20 @@ class TokscaleMcpServer:
                     snapshots=snapshots,
                     tokscale_hourly=hourly_entries,
                     current_session=session_summary,
+                    local_tz=self.local_tz,
                 )
             )
 
-        return self._ok_result(_format_forecast_report(forecasts, session_summary, policy_note))
+        return self._ok_result(
+            _format_forecast_report(
+                forecasts,
+                session_summary,
+                policy_note,
+                snapshots=snapshots,
+                now_utc=now_utc,
+                local_tz=self.local_tz,
+            )
+        )
 
     def _tool_report(self, args: Dict[str, Any]) -> Dict[str, Any]:
         view = str(args.get("view") or "models").strip().lower()

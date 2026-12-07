@@ -105,7 +105,9 @@ class TestStatusLine(unittest.TestCase):
             self.assertIn("2.0M", plain)
             self.assertIn("92%", plain)
             self.assertIn("$1.06", plain)
-            self.assertIn("5h 94.0%", plain)
+            self.assertIn("5h", plain)
+            self.assertIn("94.0%", plain)
+            self.assertIn("█", plain)
             self.assertIn("SAFE", plain)
             self.assertIn("Wk 97.8%", plain)
 

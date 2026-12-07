@@ -159,6 +159,7 @@ class TestMcpServer(unittest.TestCase):
             server = mcp_server.TokscaleMcpServer(
                 data_dir=Path(tmp),
                 now_fn=lambda: datetime(2026, 12, 7, 15, 30, 0, tzinfo=timezone.utc),
+                local_tz=timezone.utc,
             )
             with mock.patch("budget_core.fetch_agy_usage", return_value=fake_usage), mock.patch(
                 "budget_core.run_tokscale_safe", side_effect=fake_tokscale
@@ -179,6 +180,8 @@ class TestMcpServer(unittest.TestCase):
         text = resp["result"]["content"][0]["text"]
         self.assertIn("gemini-5h", text)
         self.assertIn("80.0%", text)
+        self.assertIn("█", text)
+        self.assertIn("What-If", text)
         self.assertIn("will_run_out_before_reset", text)
         self.assertIn("estimated_total_tokens_remaining", text)
 

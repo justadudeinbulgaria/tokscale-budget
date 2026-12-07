@@ -17,22 +17,54 @@ WINDOW_SECONDS = {
     "5h": 5 * 3600,
     "weekly": 7 * 86400,
 }
+WIN_CREATE_NO_WINDOW = 0x08000000
+WIN_DETACHED_PROCESS = 0x00000008
+WIN_CREATE_NEW_PROCESS_GROUP = 0x00000200
+SPARKLINE_CHARS = "▁▂▃▄▅▆▇█"
+ASCII_SPARK_CHARS = "._-:=+*#"
 
 
 class PolicyViolationError(ValueError):
     """Raised if code attempts to invoke a policy-unsafe tokscale subcommand."""
 
 
+def detached_popen_kwargs(os_name: Optional[str] = None) -> Dict[str, Any]:
+    target_os = os_name if os_name is not None else os.name
+    if target_os == "nt":
+        return {
+            "creationflags": (
+                WIN_CREATE_NO_WINDOW | WIN_DETACHED_PROCESS | WIN_CREATE_NEW_PROCESS_GROUP
+            )
+        }
+    return {"start_new_session": True}
+
+
+def _run_subprocess_kwargs() -> Dict[str, Any]:
+    if os.name == "nt":
+        return {"creationflags": WIN_CREATE_NO_WINDOW}
+    return {}
+
+
 def get_augmented_path(env_path: Optional[str] = None) -> str:
     base = env_path if env_path is not None else os.environ.get("PATH", "")
     parts = [p for p in base.split(os.pathsep) if p]
     home = Path.home()
-    candidates = [
-        str(home / ".gemini" / "antigravity-cli" / "bin"),
-        *EXTRA_PATH_DIRS,
-    ]
+    candidates: List[str] = [str(home / ".gemini" / "antigravity-cli" / "bin")]
+    if os.name == "nt":
+        appdata = os.environ.get("APPDATA", "")
+        localappdata = os.environ.get("LOCALAPPDATA", "")
+        progfiles = os.environ.get("ProgramFiles", r"C:\Program Files")
+        if appdata:
+            candidates.append(str(Path(appdata) / "npm"))
+        if localappdata:
+            candidates.append(str(Path(localappdata) / "Programs" / "nodejs"))
+            candidates.append(str(Path(localappdata) / "tokscale-budget" / "bin"))
+        if progfiles:
+            candidates.append(str(Path(progfiles) / "nodejs"))
+    else:
+        candidates.extend([str(home / ".local" / "bin"), *EXTRA_PATH_DIRS])
     for candidate in candidates:
-        if candidate not in parts and Path(candidate).is_dir():
+        if candidate and candidate not in parts and Path(candidate).is_dir():
             parts.append(candidate)
     return os.pathsep.join(parts)
 
@@ -77,6 +109,40 @@ def detect_latest_conversation_id() -> Optional[str]:
     return latest_path.stem if latest_path else None
 
 
+def find_cached_npx_tokscale(home_dir: Optional[Path] = None) -> Optional[str]:
+    home = home_dir or Path.home()
+    roots: List[Path] = [home / ".npm" / "_npx"]
+    if os.name == "nt":
+        localappdata = os.environ.get("LOCALAPPDATA", "")
+        if localappdata:
+            roots.insert(0, Path(localappdata) / "npm-cache" / "_npx")
+    npm_cache = os.environ.get("npm_config_cache", "").strip()
+    if npm_cache:
+        roots.insert(0, Path(npm_cache) / "_npx")
+
+    bin_names = ("tokscale.cmd", "tokscale.exe", "tokscale") if os.name == "nt" else ("tokscale",)
+    best_path: Optional[Path] = None
+    best_mtime = -1.0
+    for root in roots:
+        if not root.is_dir():
+            continue
+        try:
+            for entry in root.iterdir():
+                bin_dir = entry / "node_modules" / ".bin"
+                if not bin_dir.is_dir():
+                    continue
+                for bname in bin_names:
+                    cand = bin_dir / bname
+                    if cand.is_file():
+                        mtime = cand.stat().st_mtime
+                        if mtime > best_mtime:
+                            best_mtime = mtime
+                            best_path = cand
+        except OSError:
+            continue
+    return str(best_path) if best_path else None
+
+
 def build_tokscale_base_cmd() -> List[str]:
     override = os.environ.get("TOKSCALE_CMD", "").strip()
     if override:
@@ -84,6 +150,10 @@ def build_tokscale_base_cmd() -> List[str]:
     tokscale_bin = resolve_executable("tokscale")
     if tokscale_bin:
         return [tokscale_bin]
+    if os.environ.get("TOKSCALE_FORCE_NPX", "").strip() != "1":
+        cached = find_cached_npx_tokscale()
+        if cached:
+            return [cached]
     npx_bin = resolve_executable("npx") or "npx"
     return [npx_bin, "--yes", "tokscale@latest"]
 
@@ -137,6 +207,7 @@ def run_tokscale_safe(
         timeout=timeout,
         env=env,
         check=False,
+        **_run_subprocess_kwargs(),
     )
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout).strip()
@@ -157,6 +228,7 @@ def fetch_agy_usage(timeout: float = 15.0) -> Dict[str, Any]:
         timeout=timeout,
         env=env,
         check=False,
+        **_run_subprocess_kwargs(),
     )
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout).strip()
@@ -283,7 +355,21 @@ def _atomic_write_json(path: Path, data: Any) -> None:
     tmp = path.with_suffix(f".tmp.{os.getpid()}")
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(data, fh, indent=2)
-    os.replace(tmp, path)
+    if os.name != "nt":
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+    last_err: Optional[OSError] = None
+    for attempt in range(4):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError as exc:
+            last_err = exc
+            time.sleep(0.05 * (attempt + 1))
+    if last_err is not None:
+        raise last_err
 
 
 class SnapshotStore:
@@ -644,6 +730,162 @@ def format_usd(amount: Optional[float]) -> str:
     return f"${amount:.2f}"
 
 
+def render_progress_bar(fraction: float, width: int = 20, ascii_only: bool = False) -> str:
+    clamped = max(0.0, min(1.0, float(fraction)))
+    filled = int(round(clamped * width))
+    empty = max(0, width - filled)
+    fill_ch = "#" if ascii_only else "█"
+    empty_ch = "-" if ascii_only else "░"
+    return (fill_ch * filled) + (empty_ch * empty)
+
+
+def format_local_reset_time(
+    reset_time_iso: Optional[str],
+    now: Optional[datetime] = None,
+    local_tz: Optional[tzinfo] = None,
+) -> str:
+    if not reset_time_iso:
+        return "starts on first use"
+    dt = parse_iso_utc(reset_time_iso)
+    if dt is None or dt.year < 2020:
+        return "starts on first use"
+    tz = local_tz or datetime.now().astimezone().tzinfo or timezone.utc
+    local_dt = dt.astimezone(tz)
+    now_local = (now or datetime.now(timezone.utc)).astimezone(tz)
+    if local_dt.date() == now_local.date():
+        return local_dt.strftime("%H:%M local")
+    return local_dt.strftime("%b %d %H:%M")
+
+
+def compute_burn_sparkline(
+    snapshots: Sequence[Dict[str, Any]],
+    bucket_id: str,
+    reset_time: Optional[str],
+    bins: int = 12,
+    ascii_only: bool = False,
+) -> str:
+    if bins <= 0:
+        return ""
+    pts: List[Tuple[float, float]] = []
+    for snap in snapshots:
+        ts = float(snap.get("ts") or 0.0)
+        binfo = (snap.get("buckets") or {}).get(bucket_id)
+        if not isinstance(binfo, dict):
+            continue
+        if reset_time and binfo.get("reset_time") != reset_time:
+            continue
+        rem = binfo.get("remaining_fraction")
+        if ts > 0 and rem is not None:
+            pts.append((ts, float(rem)))
+    pts.sort(key=lambda item: item[0])
+    if len(pts) < 2:
+        return ""
+
+    rates: List[float] = []
+    for (t0, r0), (t1, r1) in zip(pts, pts[1:]):
+        dt_h = (t1 - t0) / 3600.0
+        if dt_h <= 1e-6:
+            continue
+        du = max(0.0, r0 - r1)
+        rates.append(du / dt_h)
+    if not rates:
+        return ""
+
+    # Resample or slice into at most `bins` slots
+    if len(rates) > bins:
+        step = len(rates) / float(bins)
+        binned: List[float] = []
+        for i in range(bins):
+            lo = int(i * step)
+            hi = max(lo + 1, int((i + 1) * step))
+            chunk = rates[lo:hi]
+            binned.append(sum(chunk) / len(chunk))
+    else:
+        binned = rates
+
+    peak = max(binned)
+    chars = ASCII_SPARK_CHARS if ascii_only else SPARKLINE_CHARS
+    if peak <= 1e-9:
+        return chars[0] * len(binned)
+    out = []
+    scale = len(chars) - 1
+    for val in binned:
+        idx = int(round((val / peak) * scale))
+        idx = max(0, min(scale, idx))
+        out.append(chars[idx])
+    return "".join(out)
+
+
+def estimate_what_if_scenarios(
+    forecast: Dict[str, Any],
+    current_session: Optional[Dict[str, Any]] = None,
+) -> List[Dict[str, Any]]:
+    est_usd = forecast.get("estimated_usd_remaining")
+    base_turns = forecast.get("estimated_turns_remaining")
+    if est_usd is None or est_usd <= 0:
+        return []
+    avg_turn_cost: Optional[float] = None
+    if (
+        current_session
+        and float(current_session.get("cost_usd") or 0.0) > 0
+        and int(current_session.get("message_count") or 0) > 0
+    ):
+        avg_turn_cost = float(current_session["cost_usd"]) / int(current_session["message_count"])
+    elif base_turns and base_turns > 0:
+        avg_turn_cost = float(est_usd) / float(base_turns)
+
+    if not avg_turn_cost or avg_turn_cost <= 0:
+        return []
+
+    base_t = int(est_usd / avg_turn_cost)
+    is_gemini = forecast.get("model_group") == "gemini"
+    lighter_label = (
+        "Switch to lighter model (e.g., Carbon/Hydrogen)"
+        if is_gemini
+        else "Switch to lighter model (e.g., Sonnet)"
+    )
+
+    configs = [
+        ("compact", "Run /compact to trim prompt context", 0.65, "~35% less input cost"),
+        ("lower_effort", "Lower /effort (e.g., xhigh -> medium)", 0.55, "~45% less reasoning output"),
+        ("lighter_model", lighter_label, 0.30, "~3.3x cheaper per turn"),
+    ]
+    results: List[Dict[str, Any]] = []
+    for key, label, mult, note in configs:
+        proj_turns = int(est_usd / (avg_turn_cost * mult))
+        extra_turns = max(0, proj_turns - base_t)
+        results.append(
+            {
+                "key": key,
+                "label": label,
+                "cost_multiplier": mult,
+                "note": note,
+                "estimated_turns_remaining": proj_turns,
+                "extra_turns_gained": extra_turns,
+            }
+        )
+    return results
+
+
+def summarize_top_sessions(
+    entries: Sequence[Dict[str, Any]], limit: int = 5
+) -> List[Dict[str, Any]]:
+    session_ids: List[str] = []
+    seen = set()
+    for e in entries:
+        sid = str(e.get("sessionId") or "")
+        if sid and sid not in seen:
+            seen.add(sid)
+            session_ids.append(sid)
+    summaries: List[Dict[str, Any]] = []
+    for sid in session_ids:
+        s = summarize_session_entries(entries, sid)
+        if s is not None:
+            summaries.append(s)
+    summaries.sort(key=lambda item: (float(item.get("cost_usd") or 0.0), int(item.get("total_tokens") or 0)), reverse=True)
+    return summaries[:limit]
+
+
 def forecast_bucket(
     bucket: Dict[str, Any],
     now: Optional[datetime] = None,
@@ -954,8 +1196,8 @@ class TokscaleCache:
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                start_new_session=True,
                 env=env,
+                **detached_popen_kwargs(),
             )
             return True
         except OSError:
