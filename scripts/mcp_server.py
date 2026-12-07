@@ -525,7 +525,7 @@ class TokscaleMcpServer:
             return self._ok_result("```json\n" + json.dumps(data, indent=2) + "\n```")
 
         extra.append("--light")
-        text = budget_core.run_tokscale_safe(view, extra, expect_json=False)
+        text = budget_core.strip_ansi(budget_core.run_tokscale_safe(view, extra, expect_json=False))
         return self._ok_result("```text\n" + text + "\n```")
 
     @staticmethod

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -22,6 +23,11 @@ WIN_DETACHED_PROCESS = 0x00000008
 WIN_CREATE_NEW_PROCESS_GROUP = 0x00000200
 SPARKLINE_CHARS = "▁▂▃▄▅▆▇█"
 ASCII_SPARK_CHARS = "._-:=+*#"
+ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+
+
+def strip_ansi(text: str) -> str:
+    return ANSI_ESCAPE_RE.sub("", text)
 
 
 class PolicyViolationError(ValueError):
@@ -200,6 +206,8 @@ def run_tokscale_safe(
     cmd = build_tokscale_base_cmd() + build_safe_tokscale_args(subcommand, extra_args)
     env = dict(os.environ)
     env["PATH"] = get_augmented_path(env.get("PATH"))
+    if not expect_json:
+        env["NO_COLOR"] = "1"
     proc = subprocess.run(
         cmd,
         capture_output=True,

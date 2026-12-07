@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "tokscale-budget",
   "displayName": "Tokscale Budget",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Policy-compliant tokscale session analytics, /usage-pro dashboard, model quota-awareness tools, and live status line.",
   "logo": "assets/logo.svg",
   "author": {

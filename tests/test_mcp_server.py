@@ -298,6 +298,29 @@ class TestMcpServer(unittest.TestCase):
         self.assertIsNotNone(data["planned_task_assessment"])
         self.assertTrue(data["planned_task_assessment"]["fits_in_remaining_5h"])
 
+    def test_report_tool_light_format_strips_ansi_escape_codes(self) -> None:
+        ansi_table = "\x1b[36mToken Usage Report\x1b[0m\n\x1b[90m┌──┐\x1b[0m\n\x1b[32m$12.34\x1b[0m"
+        with tempfile.TemporaryDirectory() as tmp:
+            server = mcp_server.TokscaleMcpServer(data_dir=Path(tmp))
+            with mock.patch("budget_core.run_tokscale_safe", return_value=ansi_table):
+                resp = server.handle_request(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 7,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "tokscale_report",
+                            "arguments": {"view": "models", "period": "today", "format": "light"},
+                        },
+                    }
+                )
+        assert resp is not None
+        self.assertFalse(resp["result"]["isError"])
+        text = resp["result"]["content"][0]["text"]
+        self.assertNotIn("\x1b[", text)
+        self.assertIn("Token Usage Report", text)
+        self.assertIn("$12.34", text)
+
 
 if __name__ == "__main__":
     unittest.main()
